@@ -1,0 +1,124 @@
+name: Daily NBA Baseline (Last-Season Rates)
+on:
+  schedule:
+    - cron: "0 13 * * *"   # 09:00 America/New_York
+  workflow_dispatch:
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install nba_api pandas numpy pyarrow
+      - name: Build projections
+        run: |
+          python - <<'PY'
+import time
+import pandas as pd, numpy as np
+from datetime import datetime
+from nba_api.stats.endpoints import leaguegamelog
+
+SEASON_BASE = "2024-25"   # last completed season
+SEASON_CURR = "2025-26"   # label only; projections are based on last season until new games exist
+
+def mmss_to_min(x):
+    if isinstance(x, str) and ":" in x:
+        m, s = x.split(":"); return int(m) + int(s)/60
+    try: return float(x)
+    except: return np.nan
+
+def safenum(s): return pd.to_numeric(s, errors="coerce").fillna(0.0)
+
+def dk_points(r):
+    pts = r["PTS"]; threes = r.get("FG3M", 0.0)
+    reb, ast, stl, blk, tov = r["REB"], r["AST"], r["STL"], r["BLK"], r["TOV"]
+    dd = 1 if sum([pts>=10, reb>=10, ast>=10, stl>=10, blk>=10]) >= 2 else 0
+    td = 1 if sum([pts>=10, reb>=10, ast>=10, stl>=10, blk>=10]) >= 3 else 0
+    return pts + 0.5*threes + 1.25*reb + 1.5*ast + 2*stl + 2*blk - 0.5*tov + 1.5*dd + 3*td
+
+def fd_points(r):
+    return r["PTS"] + 1.2*r["REB"] + 1.5*r["AST"] + 3*r["STL"] + 3*r["BLK"] - r["TOV"]
+
+def shrink_per_minute(df, col, prior_weight=50):
+    league_mean = df[col].mean()
+    grp = df.groupby("PLAYER_ID")[col].agg(["mean","count"])
+    return ((grp["count"]*grp["mean"] + prior_weight*league_mean) / (grp["count"] + prior_weight)).rename(col + "_SHRUNK")
+
+def fetch_chunk(season, d0, d1, tries=5, pause=3, timeout=120):
+    last = None
+    for k in range(tries):
+        try:
+            return leaguegamelog.LeagueGameLog(
+                season=season,
+                season_type_all_star="Regular Season",
+                player_or_team_abbreviation="P",
+                date_from_nullable=d0,
+                date_to_nullable=d1,
+                timeout=timeout
+            ).get_data_frames()[0]
+        except Exception as e:
+            last = e; time.sleep(pause*(k+1))
+    raise last
+
+# Pull last season in monthly windows to avoid timeouts
+windows = [("10/01/2024","10/31/2024"),("11/01/2024","11/30/2024"),("12/01/2024","12/31/2024"),
+           ("01/01/2025","01/31/2025"),("02/01/2025","02/28/2025"),("03/01/2025","03/31/2025"),
+           ("04/01/2025","04/30/2025")]
+frames = []
+for d0,d1 in windows:
+    df = fetch_chunk(SEASON_BASE, d0, d1)
+    if not df.empty: frames.append(df)
+base = pd.concat(frames, ignore_index=True)
+
+# Normalize and compute fantasy outputs
+base["GAME_DATE"] = pd.to_datetime(base["GAME_DATE"])
+base = base.rename(columns={"MIN":"MINUTES"})
+base["MINUTES"] = base["MINUTES"].map(mmss_to_min)
+for c in ["PTS","REB","AST","STL","BLK","TOV","FG3M","FGA","FTA"]:
+    if c in base.columns: base[c] = safenum(base[c])
+base = base[base["MINUTES"]>0].copy()
+base["DK_FPTS"] = base.apply(dk_points, axis=1)
+base["FD_FPTS"] = base.apply(fd_points, axis=1)
+base["DK_FPPM"] = base["DK_FPTS"] / base["MINUTES"]
+base["FD_FPPM"] = base["FD_FPTS"] / base["MINUTES"]
+
+# Minutes baseline (last 5 of last season) and shrunk per-minute rates
+base = base.sort_values(["PLAYER_ID","GAME_DATE"])
+base["MP_ROLL5"] = base.groupby("PLAYER_ID")["MINUTES"].rolling(5, min_periods=3).mean().reset_index(level=0, drop=True)
+dk_shr = shrink_per_minute(base, "DK_FPPM", prior_weight=50)
+fd_shr = shrink_per_minute(base, "FD_FPPM", prior_weight=50)
+base = base.merge(dk_shr, left_on="PLAYER_ID", right_index=True, how="left")
+base = base.merge(fd_shr, left_on="PLAYER_ID", right_index=True, how="left")
+
+# Per-player latest row from last season
+base_latest = (base.groupby("PLAYER_ID").tail(1)[
+    ["PLAYER_ID","PLAYER_NAME","TEAM_ABBREVIATION","MP_ROLL5","DK_FPPM_SHRUNK","FD_FPPM_SHRUNK"]
+].rename(columns={"MP_ROLL5":"MP_BASE"})).reset_index(drop=True)
+
+# Today’s projections use last season minutes and last season rates
+slate = base_latest.copy()
+slate["USG_MULT"] = 1.0
+slate["DK_BASELINE"] = slate["MP_BASE"] * slate["DK_FPPM_SHRUNK"] * slate["USG_MULT"]
+slate["FD_BASELINE"] = slate["MP_BASE"] * slate["FD_FPPM_SHRUNK"] * slate["USG_MULT"]
+slate = slate[["PLAYER_NAME","TEAM_ABBREVIATION","MP_BASE","DK_FPPM_SHRUNK","FD_FPPM_SHRUNK","DK_BASELINE","FD_BASELINE"]] \
+         .dropna(subset=["MP_BASE","DK_FPPM_SHRUNK","FD_FPPM_SHRUNK"]) \
+         .sort_values("DK_BASELINE", ascending=False).reset_index(drop=True)
+
+stamp = datetime.utcnow().strftime("%Y-%m-%d")
+out = f"projections_{SEASON_CURR}_using_{SEASON_BASE}_rates_{stamp}.csv"
+slate.to_csv(out, index=False)
+print(out, "written with", len(slate), "rows")
+PY
+      - name: Commit CSV
+        run: |
+          git config user.name "actions-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add projections_*.csv
+          git commit -m "daily projections using last-season rates" || echo "nothing to commit"
+          git push
